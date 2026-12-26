@@ -1,0 +1,116 @@
+name: 每日番茄扫榜自动更新
+
+on:
+  schedule:
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: fanqie-daily
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 下载仓库
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装采集器
+        run: |
+          pip install git+https://github.com/WindXRan/fanqie-radar.git
+
+      - name: 采集真实榜单
+        run: |
+          mkdir -p /tmp/fanqie-scrape
+          cd /tmp/fanqie-scrape
+          fanqie-radar-scrape
+
+      - name: 合并数据并保存历史
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          from datetime import datetime, timezone, timedelta
+
+          root = Path('/tmp/fanqie-scrape/data')
+          snapshots = []
+          for gender in ('female', 'male'):
+              for rank in ('read', 'new'):
+                  files = sorted(root.glob(
+                      f'fanqie_{gender}_{rank}_ranks_*.json'
+                  ))
+                  if not files:
+                      raise RuntimeError(f'缺少榜单: {gender}/{rank}')
+                  obj = json.loads(files[-1].read_text(encoding='utf-8'))
+                  count = sum(len(c.get('books', []))
+                              for c in obj.get('categories', []))
+                  if count == 0:
+                      raise RuntimeError('榜单为空，停止更新')
+                  obj['channel'] = '女频' if gender == 'female' else '男频'
+                  snapshots.append(obj)
+                  print(gender, rank, count)
+
+          data = Path('data')
+          history = data / 'history'
+          history.mkdir(parents=True, exist_ok=True)
+          date = datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d')
+          payload = json.dumps(snapshots, ensure_ascii=False, indent=2)
+          today = data / 'today.json'
+          yesterday = data / 'yesterday.json'
+
+          previous = sorted(p for p in history.glob('*.json')
+                            if p.stem < date)
+          if previous:
+              yesterday.write_bytes(previous[-1].read_bytes())
+
+          today.write_text(payload, encoding='utf-8')
+          (history / f'{date}.json').write_text(payload, encoding='utf-8')
+          print('真实榜单保存成功')
+          PY
+
+      - name: 保存数据到仓库
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if ! git diff --cached --quiet; then
+            git commit -m "更新番茄小说榜单"
+            git push
+          fi
+
+      - name: 准备网站文件
+        run: |
+          mkdir -p _site
+          cp index.html _site/
+          cp -r data _site/
+
+      - name: 配置 Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传网站
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: scrape
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 发布最新网站
+        id: deployment
+        uses: actions/deploy-pages@v4
